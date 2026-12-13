@@ -4,32 +4,44 @@
 
 ## 运行
 
-```bash
-./dist/claudeconfswap
-```
+单文件可执行程序，无需安装运行时。中文字体已内嵌。
 
-单文件可执行程序，无需安装运行时。中文字体已内嵌。由于是 Linux GUI 程序，在图形桌面环境下直接运行即可。
+| 平台 | 产物 |
+| --- | --- |
+| Linux x86_64 | `dist/claudeconfswap-linux-x86_64` |
+| Windows x86_64 | `dist/claudeconfswap-windows-x86_64.exe` |
+
+Windows 版声明为 GUI 子系统，双击运行不会弹控制台窗口。
 
 如需编译：
 
 ```bash
-cargo build --release
-# 产物在 target/release/claudeconfswap
+cargo build --release                                          # Linux
+cargo build --release --target x86_64-pc-windows-gnu           # Windows（需 mingw-w64）
 ```
+
+## 跨平台说明
+
+同一份代码在 Linux 与 Windows 上编译，平台差异集中处理在 `src/config.rs`：
+
+- **权限保留**：Unix 保留 mode 位；Windows 没有 mode 概念，改为保留「只读」属性（ACL 继承自所在目录，rename 不会改变它）。
+- **原子替换**：两平台的 `fs::rename` 都能覆盖已存在文件。Windows 上 std 内部用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，目标带只读属性时会自动降级到忽略只读位的路径。
+- **父目录 fsync**：仅 Unix 执行。Windows 上不能对目录打开文件句柄，NTFS 的 rename 元数据由系统保证。
+- **软链接**：两平台都能检测。Windows 上创建符号链接需要管理员权限或开启开发者模式，相关测试在无权限时显式跳过并打印原因。
 
 ## 数据位置
 
 - 预设：`~/.claude/claudeconfswap/presets.json`
 - 备份：`~/.claude/claudeconfswap/backups/settings.json.<时间戳>.bak`
 
-目标配置文件固定为 `~/.claude/settings.json`。
+目标配置文件固定为 `~/.claude/settings.json`。Windows 上 `~` 即 `%USERPROFILE%`（`SHGetKnownFolderPath(FOLDERID_Profile)`）。
 
 ## 功能
 
 - 顶部操作按钮：`保存`（保存预设编辑）、`删除`（删除当前预设）、`对比`（差异预览）、`应用(覆写)`（写入配置文件）
 - 预设列表：新建、切换、逐行删除（每行右侧 ✕ 按钮）；预置四套（日常开发 / 只读审查 / 调试模式 / 极简配置）
 - JSON 编辑器：实时校验格式，格式错误时禁止保存与应用
-- 一键应用：备份当前配置 → 校验 → 原子覆写（临时文件 + fsync + rename），保留原文件权限位
+- 一键应用：备份当前配置 → 校验 → 原子覆写（临时文件 + fsync + rename），保留原文件权限
 - 软链接防护：检测到目标是软链接时弹窗警告，默认拒绝写入；确认后写入链接指向的真实文件，链接结构保持不变
 - 备份当前 / 回滚到最近备份：位于操作日志标题栏右侧
 - 操作日志
@@ -52,7 +64,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test -- --test-threads=1
+cargo test --release
 ```
 
 67 个单元测试，分三层：
@@ -61,6 +73,13 @@ cargo test -- --test-threads=1
 - **异常环境**：备份目录只读、目标目录只读、大配置写入、并发读取一致性
 - **畸形数据**：单条预设畸形时其余保留、重复 id 去重、字段缺失兜底、全部畸形、深层嵌套、空文件
 
-测试使用隔离的临时 HOME，不会触碰真实配置。备份列表按修改时间排序而非文件名，避免同秒多次备份时回滚拿到错误版本。
+### 测试隔离
+
+`src/testutil.rs` 里的 `TestHome` 负责隔离：每个测试独占一个临时 home 目录，同时持有**进程内串行锁**。两点原因：
+
+1. 环境变量是进程全局的。libtest 默认多线程并行，几十个测试同时改 `HOME` 会互相踩踏——修复前 67 个测试并行时大面积随机失败，每次失败集合都不同，单线程却全过。
+2. Windows 上 `dirs::home_dir()` 走 `SHGetKnownFolderPath`，**完全不读环境变量**，用 `HOME` 隔离在 Windows 上彻底失效，测试会直接改写用户真实配置。
+
+因此测试构建里 `store::home_dir()` 在缺少 `TestHome` 时**直接 panic**，而不是回退到真实 home——回退会静默改写用户配置。
 
 > 测试套件经过**变异验证**：逐个把修复退回旧实现，确认对应测试确实会失败——避免写出"永远通过"的假测试。

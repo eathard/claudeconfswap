@@ -6,10 +6,34 @@ use std::time::SystemTime;
 
 use crate::model::AppState;
 
+/// 用户 home 目录。
+///
+/// 生产环境走 `dirs::home_dir()`（Linux/macOS 读 `$HOME`，Windows 走
+/// `SHGetKnownFolderPath`）。测试环境下必须由 `TestHome` 覆盖，
+/// 否则 Windows 上无法隔离——`SHGetKnownFolderPath` 不读环境变量，
+/// 测试会直接改写用户真实的 `~/.claude/settings.json`。
+///
+/// 测试构建里如果 override 缺失，说明有测试漏了 `TestHome`；
+/// 这时**直接 panic 而不是回退到真实 home**——回退会静默改写用户配置，
+/// 曾经真的这样把一份真实 settings.json 写坏过。
+pub fn home_dir() -> Result<PathBuf> {
+    // 两个分支都写成块，cfg 只会保留其中一个，剩下的正好是函数尾表达式。
+    #[cfg(test)]
+    {
+        Ok(crate::testutil::home_override().expect(
+            "测试中必须先创建 TestHome 再访问 home 目录，\
+             否则会改写用户真实配置（TestHome 持有串行锁并指向临时目录）",
+        ))
+    }
+    #[cfg(not(test))]
+    {
+        dirs::home_dir().context("无法确定用户 home 目录")
+    }
+}
+
 /// claudeconfswap 自己的数据目录：~/.claude/claudeconfswap/
 pub fn data_dir() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("无法确定用户 home 目录")?;
-    Ok(home.join(".claude").join("claudeconfswap"))
+    Ok(home_dir()?.join(".claude").join("claudeconfswap"))
 }
 
 pub fn presets_path() -> Result<PathBuf> {
@@ -22,8 +46,7 @@ pub fn backup_dir() -> Result<PathBuf> {
 
 /// 目标配置文件：~/.claude/settings.json
 pub fn target_path() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("无法确定用户 home 目录")?;
-    Ok(home.join(".claude").join("settings.json"))
+    Ok(home_dir()?.join(".claude").join("settings.json"))
 }
 
 pub fn ensure_dirs() -> Result<()> {
@@ -60,7 +83,7 @@ pub fn load_state_with_report() -> Result<(AppState, usize)> {
                 eprintln!("presets.json 有 {} 条重复 id 的预设已被去重。", dropped);
                 let _ = save_state(&state);
             }
-            return Ok((state, dropped));
+            Ok((state, dropped))
         }
         Err(whole_err) => {
             // 逐条抢救：只丢弃真正畸形的那几条。
@@ -218,20 +241,20 @@ pub fn count_backups() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::TestHome;
 
-    fn setup_home(name: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("ccs_test_store_{}_{}", name, std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        std::env::set_var("HOME", &base);
-        base
+    /// 每个测试独占一个临时 home（同时持有串行锁，避免并行互相污染）。
+    fn setup_home(name: &str) -> TestHome {
+        TestHome::new(name)
     }
 
     #[test]
     fn state_roundtrip() {
-        setup_home("roundtrip");
-        let mut state = AppState::default();
-        state.selected_id = Some("p2".into());
+        let _home = setup_home("roundtrip");
+        let state = AppState {
+            selected_id: Some("p2".into()),
+            ..Default::default()
+        };
         save_state(&state).unwrap();
         let loaded = load_state().unwrap();
         assert_eq!(loaded.selected_id, Some("p2".into()));
@@ -241,7 +264,7 @@ mod tests {
 
     #[test]
     fn save_state_leaves_no_temp_file() {
-        setup_home("no_tmp");
+        let _home = setup_home("no_tmp");
         save_state(&AppState::default()).unwrap();
         let dir = data_dir().unwrap();
         let leftovers: Vec<_> = fs::read_dir(&dir)
@@ -256,7 +279,7 @@ mod tests {
     #[test]
     fn corrupt_presets_falls_back_and_preserves_broken_file() {
         // 关键：presets.json 损坏时程序仍要能启动，且坏文件不能被静默覆盖。
-        setup_home("corrupt");
+        let _home = setup_home("corrupt");
         ensure_dirs().unwrap();
         let p = presets_path().unwrap();
         fs::write(&p, "{ this is not valid json").unwrap();
@@ -280,7 +303,7 @@ mod tests {
     #[test]
     fn single_malformed_preset_does_not_wipe_all_presets() {
         // 关键：一条预设写错不能导致用户全部预设丢失。
-        setup_home("salvage");
+        let _home = setup_home("salvage");
         ensure_dirs().unwrap();
         let json = r#"{
   "target_path_display": "~/.claude/settings.json",
@@ -307,7 +330,7 @@ mod tests {
 
     #[test]
     fn salvage_preserves_selected_and_active_ids() {
-        setup_home("salvage_ids");
+        let _home = setup_home("salvage_ids");
         ensure_dirs().unwrap();
         let json = r#"{
   "target_path_display": "/custom/path",
@@ -332,7 +355,7 @@ mod tests {
     #[test]
     fn duplicate_preset_ids_are_deduplicated() {
         // id 重复会让选择/删除指向错误对象，必须去重。
-        setup_home("salvage_dup");
+        let _home = setup_home("salvage_dup");
         ensure_dirs().unwrap();
         let json = r#"{
   "target_path_display": "x",
@@ -354,7 +377,7 @@ mod tests {
 
     #[test]
     fn missing_optional_fields_fall_back_to_defaults() {
-        setup_home("salvage_missing");
+        let _home = setup_home("salvage_missing");
         ensure_dirs().unwrap();
         // 顶层缺少 selected_id 等字段，但 presets 数组完整
         let json = r#"{"presets":[
@@ -371,7 +394,7 @@ mod tests {
 
     #[test]
     fn all_presets_malformed_yields_empty_but_valid_state() {
-        setup_home("salvage_all_bad");
+        let _home = setup_home("salvage_all_bad");
         ensure_dirs().unwrap();
         let json = r#"{"presets":[
   {"id":"p1","name":"A","color":[1,2]},
@@ -389,7 +412,7 @@ mod tests {
     #[test]
     fn presets_not_array_falls_back_to_default() {
         // 连数组结构都没有：无法抢救，回退默认并保留坏文件。
-        setup_home("salvage_notarray");
+        let _home = setup_home("salvage_notarray");
         ensure_dirs().unwrap();
         fs::write(presets_path().unwrap(), r#"{"presets":"这不是数组"}"#).unwrap();
 
@@ -409,7 +432,7 @@ mod tests {
     #[test]
     fn salvage_result_is_written_back() {
         // 抢救后的结果应落盘，避免下次启动重复解析坏数据。
-        setup_home("salvage_persist");
+        let _home = setup_home("salvage_persist");
         ensure_dirs().unwrap();
         let json = r#"{"presets":[
   {"id":"p1","name":"好预设","desc":"d","abbr":"A","color":[1,2,3],"content":"{}"},
@@ -428,7 +451,7 @@ mod tests {
     #[test]
     fn deeply_nested_presets_json_is_rejected_safely() {
         // serde 有 128 层递归保护，深层嵌套应报错而非栈溢出。
-        setup_home("deep_nest");
+        let _home = setup_home("deep_nest");
         ensure_dirs().unwrap();
         let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
         fs::write(presets_path().unwrap(), &deep).unwrap();
@@ -440,7 +463,7 @@ mod tests {
 
     #[test]
     fn empty_presets_file_falls_back_to_default() {
-        setup_home("empty_file");
+        let _home = setup_home("empty_file");
         ensure_dirs().unwrap();
         fs::write(presets_path().unwrap(), "").unwrap();
         let (state, _) = load_state_with_report().unwrap();
@@ -449,7 +472,7 @@ mod tests {
 
     #[test]
     fn valid_state_reports_zero_dropped() {
-        setup_home("no_drop");
+        let _home = setup_home("no_drop");
         let (_, dropped) = load_state_with_report().unwrap();
         assert_eq!(dropped, 0, "正常状态不应报告丢弃");
     }
@@ -457,7 +480,7 @@ mod tests {
     #[test]
     fn backup_list_sorted_by_mtime_newest_first() {
         // 关键：同秒多次备份文件名排序会出错，必须按 mtime 排序。
-        setup_home("sort");
+        let _home = setup_home("sort");
         ensure_dirs().unwrap();
         let dir = backup_dir().unwrap();
 
@@ -483,7 +506,7 @@ mod tests {
 
     #[test]
     fn backup_list_ignores_non_bak_files() {
-        setup_home("filter");
+        let _home = setup_home("filter");
         ensure_dirs().unwrap();
         let dir = backup_dir().unwrap();
         fs::write(dir.join("a.bak"), "x").unwrap();
@@ -494,7 +517,7 @@ mod tests {
 
     #[test]
     fn backup_same_second_does_not_overwrite() {
-        setup_home("same_sec");
+        let _home = setup_home("same_sec");
         ensure_dirs().unwrap();
         let src = data_dir().unwrap().join("src.json");
         fs::write(&src, "content").unwrap();

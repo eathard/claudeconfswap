@@ -863,29 +863,46 @@ enum ModalAction {
 mod tests {
     use super::*;
     use crate::store;
+    use crate::testutil::TestHome;
     use eframe::App as _;
+    // 仅「目录只读」相关测试用到，且这些测试已 cfg(unix)。
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
-    /// 隔离 HOME，避免测试触碰真实配置。
-    fn setup_home(name: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("ccs_ui_test_{}_{}", name, std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        std::env::set_var("HOME", &base);
-        base
+    /// 被测 App + 它独占的隔离 home。
+    ///
+    /// 用 Deref/DerefMut 转发到 App，这样测试里 `app.state`、`&mut app` 等
+    /// 原有写法都不用改；`_home` 字段保证隔离目录与串行锁活到测试结束。
+    struct TestApp {
+        app: ClaudeConfSwapApp,
+        _home: TestHome,
     }
 
-    /// 构造一个被测试的 App 实例。
-    fn make_app(name: &str) -> ClaudeConfSwapApp {
-        setup_home(name);
-        ClaudeConfSwapApp::new().expect("初始化应成功")
+    impl std::ops::Deref for TestApp {
+        type Target = ClaudeConfSwapApp;
+
+        fn deref(&self) -> &ClaudeConfSwapApp {
+            &self.app
+        }
+    }
+
+    impl std::ops::DerefMut for TestApp {
+        fn deref_mut(&mut self) -> &mut ClaudeConfSwapApp {
+            &mut self.app
+        }
+    }
+
+    /// 构造一个被测试的 App 实例，home 指向独立的临时目录。
+    fn make_app(name: &str) -> TestApp {
+        let home = TestHome::new(name);
+        let app = ClaudeConfSwapApp::new().expect("初始化应成功");
+        TestApp { app, _home: home }
     }
 
     /// 驱动一帧真实 egui 渲染，模拟用户停留在窗口上。
     ///
     /// 纹理 delta 必须被消费，否则 epaint 在 drop 时会 panic。
-    fn run_frame(app: &mut ClaudeConfSwapApp, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn run_frame(app: &mut TestApp, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.ui(ui, frame);
         });
@@ -1270,6 +1287,9 @@ mod tests {
 
     // ---------- 异常环境 ----------
 
+    /// 仅 Unix：用目录权限位制造写入失败。
+    /// Windows 上目录的只读属性不会阻止在其中创建文件，无法这样构造。
+    #[cfg(unix)]
     #[test]
     fn apply_aborts_when_backup_dir_not_writable() {
         // 关键：备份失败必须中止覆写，否则原配置不可恢复。
@@ -1297,6 +1317,8 @@ mod tests {
         );
     }
 
+    /// 仅 Unix：同上，Windows 上无法用目录权限位制造写入失败。
+    #[cfg(unix)]
     #[test]
     fn apply_fails_cleanly_when_target_dir_readonly() {
         // 目标目录只读时写入应失败，且不能留下损坏文件。
@@ -1352,23 +1374,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_home_dir_is_handled_without_panic() {
-        // HOME 指向不可用路径时，各操作应返回错误而不是 panic。
-        let base = std::env::temp_dir().join(format!("ccs_ui_test_nohome_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        std::env::set_var("HOME", &base);
+    fn write_into_fresh_home_does_not_panic() {
+        // home 下连 .claude 目录都不存在时，各操作应返回错误而不是 panic。
+        let _home = TestHome::new("nohome");
 
         // 目标路径仍可计算，只是文件不存在——不应 panic
         let r = config::atomic_write("{\"x\":1}", false);
-        assert!(r.is_ok(), "HOME 有效时应能正常写入: {:?}", r.err());
+        assert!(r.is_ok(), "home 有效时应能正常写入: {:?}", r.err());
     }
 
     // ---------- 帧渲染稳定性 ----------
 
     /// 注入一次真实点击（按下 + 抬起）到指定坐标。
     fn click_at(
-        app: &mut ClaudeConfSwapApp,
+        app: &mut TestApp,
         ctx: &egui::Context,
         frame: &mut eframe::Frame,
         pos: egui::Pos2,

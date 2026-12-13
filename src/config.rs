@@ -1,8 +1,10 @@
 use anyhow::{bail, Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 
 use crate::store;
 
@@ -80,6 +82,58 @@ pub fn resolve_write_path() -> Result<PathBuf> {
     }
 }
 
+/// 覆写前记下原文件的权限特征，rename 之后套用到新文件上。
+///
+/// Unix 上是 mode 位；Windows 没有 mode 概念，只需保留「只读」属性
+/// （ACL 继承自所在目录，rename 不会改变它）。
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Perms {
+    mode: u32,
+}
+
+#[cfg(unix)]
+fn capture_perms(path: &Path) -> io::Result<Perms> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Perms {
+            mode: m.permissions().mode() & 0o7777,
+        }),
+        // 文件不存在时用常规的 0644。
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Perms { mode: 0o644 }),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn apply_perms(path: &Path, perms: Perms) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(perms.mode))
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct Perms {
+    readonly: bool,
+}
+
+#[cfg(windows)]
+fn capture_perms(path: &Path) -> io::Result<Perms> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Perms {
+            readonly: m.permissions().readonly(),
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Perms { readonly: false }),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn apply_perms(path: &Path, perms: Perms) -> io::Result<()> {
+    // 必须基于现有 Permissions 改只读位，直接新建会丢掉其他元信息。
+    let mut p = fs::metadata(path)?.permissions();
+    p.set_readonly(perms.readonly);
+    fs::set_permissions(path, p)
+}
+
 /// 原子覆写 settings.json。
 ///
 /// 步骤：解析真实路径 -> 写同目录临时文件 -> fsync -> 保留原权限 -> rename 覆盖。
@@ -100,14 +154,9 @@ pub fn atomic_write(content: &str, allow_symlink: bool) -> Result<bool> {
     let parent = path.parent().context("目标路径没有父目录")?;
     fs::create_dir_all(parent)?;
 
-    // 记录原权限位；文件不存在时用 0644。
-    let mode = match fs::metadata(&path) {
-        Ok(m) => m.permissions().mode() & 0o7777,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0o644,
-        Err(e) => {
-            return Err(e).with_context(|| format!("读取 {} 权限失败", path.display()));
-        }
-    };
+    // 记录原权限特征；文件不存在时用默认值。
+    let perms = capture_perms(&path)
+        .with_context(|| format!("读取 {} 权限失败", path.display()))?;
 
     // 临时文件名带 pid，避免多实例并发时互相踩踏。
     let tmp = parent.join(format!(".settings.json.ccs-{}.tmp", std::process::id()));
@@ -123,12 +172,14 @@ pub fn atomic_write(content: &str, allow_symlink: bool) -> Result<bool> {
     }
 
     // 把权限设成与原文件一致，避免 rename 后权限变化。
-    if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+    if let Err(e) = apply_perms(&tmp, perms) {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("设置 {} 权限失败", tmp.display()));
     }
 
-    // 原子替换。Windows 上 rename 不能覆盖已存在文件，但本项目目标平台是 Linux。
+    // 原子替换。Windows 上 std 的 rename 内部用
+    // MoveFileExW(MOVEFILE_REPLACE_EXISTING)，同样能覆盖已存在文件；
+    // 目标带只读属性时会自动降级到 SetFileInformationByHandle 忽略只读位。
     if let Err(e) = fs::rename(&tmp, &path) {
         // 失败时清理临时文件，避免留下垃圾。
         let _ = fs::remove_file(&tmp);
@@ -136,6 +187,9 @@ pub fn atomic_write(content: &str, allow_symlink: bool) -> Result<bool> {
     }
 
     // 尽力同步父目录元数据，确保 rename 落盘。
+    // Windows 上不能对目录打开文件句柄（需要 FILE_FLAG_BACKUP_SEMANTICS），
+    // 且 NTFS 的 rename 元数据由系统保证，跳过即可。
+    #[cfg(unix)]
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
     }
@@ -146,14 +200,11 @@ pub fn atomic_write(content: &str, allow_symlink: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::testutil::TestHome;
 
-    fn setup_home(name: &str) -> std::path::PathBuf {
-        let base = std::env::temp_dir().join(format!("ccs_test_{}_{}", name, std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        std::env::set_var("HOME", &base);
-        base
+    /// 每个测试独占一个临时 home（同时持有串行锁，避免并行互相污染）。
+    fn setup_home(name: &str) -> TestHome {
+        TestHome::new(name)
     }
 
     // ---------- JSON 校验 ----------
@@ -191,7 +242,7 @@ mod tests {
 
     #[test]
     fn atomic_write_and_read_roundtrip() {
-        setup_home("write");
+        let _home = setup_home("write");
         let content = "{\n  \"model\": \"x\"\n}";
         atomic_write(content, false).unwrap();
         assert_eq!(read_target().unwrap().trim(), content);
@@ -199,9 +250,9 @@ mod tests {
 
     #[test]
     fn atomic_write_leaves_no_temp_file() {
-        let base = setup_home("notmp");
+        let home = setup_home("notmp");
         atomic_write("{}", false).unwrap();
-        let dir = base.join(".claude");
+        let dir = home.join(".claude");
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -211,9 +262,12 @@ mod tests {
         assert!(leftovers.is_empty(), "不应残留临时文件，实际: {:?}", leftovers);
     }
 
+    /// 覆写后必须保留原文件的权限特征。
+    /// Unix 验 mode 位，Windows 验只读属性（Windows 没有 mode 概念）。
+    #[cfg(unix)]
     #[test]
     fn atomic_write_preserves_mode() {
-        setup_home("mode");
+        let _home = setup_home("mode");
         atomic_write("{}", false).unwrap();
         let p = store::target_path().unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
@@ -222,16 +276,35 @@ mod tests {
         assert_eq!(mode, 0o600, "权限位应保留");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_preserves_readonly() {
+        let _home = setup_home("mode");
+        atomic_write("{}", false).unwrap();
+        let p = store::target_path().unwrap();
+        let mut perm = fs::metadata(&p).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&p, perm).unwrap();
+
+        // 目标只读时 std 的 rename 会降级到忽略只读位的路径，仍应成功。
+        atomic_write("{\"b\":2}", false).unwrap();
+        assert_eq!(read_target().unwrap().trim(), "{\"b\":2}", "应能覆盖只读文件");
+        assert!(
+            fs::metadata(&p).unwrap().permissions().readonly(),
+            "只读属性应保留"
+        );
+    }
+
     #[test]
     fn read_missing_file_returns_empty() {
-        setup_home("missing");
+        let _home = setup_home("missing");
         assert_eq!(read_target().unwrap(), "");
     }
 
     #[test]
     fn read_non_utf8_returns_error_not_empty() {
         // 关键：非 UTF-8 必须报错，绝不能当成空文件，否则会诱发无备份覆写。
-        setup_home("nonutf8");
+        let _home = setup_home("nonutf8");
         let p = store::target_path().unwrap();
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, [0x7b, 0xff, 0xfe, 0x7d]).unwrap();
@@ -241,7 +314,7 @@ mod tests {
 
     #[test]
     fn read_oversized_file_is_rejected() {
-        setup_home("oversize");
+        let _home = setup_home("oversize");
         let p = store::target_path().unwrap();
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         let big = vec![b'a'; (MAX_CONFIG_BYTES + 1024) as usize];
@@ -252,14 +325,45 @@ mod tests {
 
     // ---------- 软链接 ----------
 
+    /// 建一个指向 `target` 的文件软链接。
+    ///
+    /// Windows 上建符号链接需要管理员权限或开启开发者模式。
+    #[cfg(unix)]
+    fn make_symlink(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn make_symlink(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    /// 建链接，缺权限时返回 false 让调用方显式跳过（不静默通过掩盖问题）。
+    fn symlink_or_skip(target: &Path, link: &Path, test_name: &str) -> bool {
+        match make_symlink(target, link) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!(
+                    "跳过 {}：当前环境无权创建符号链接（{}）。\
+                     Windows 上需管理员权限或开启开发者模式。",
+                    test_name, e
+                );
+                false
+            }
+            Err(e) => panic!("创建符号链接失败: {}", e),
+        }
+    }
+
     #[test]
     fn symlink_is_detected_and_rejected_by_default() {
-        setup_home("symlink");
+        let _home = setup_home("symlink");
         let target = store::target_path().unwrap();
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         let real = target.parent().unwrap().join("real.json");
         fs::write(&real, "{}").unwrap();
-        std::os::unix::fs::symlink(&real, &target).unwrap();
+        if !symlink_or_skip(&real, &target, "symlink_is_detected_and_rejected_by_default") {
+            return;
+        }
 
         let (exists, is_link) = inspect_target().unwrap();
         assert!(exists && is_link, "应检测到软链接");
@@ -269,12 +373,14 @@ mod tests {
     #[test]
     fn symlink_write_preserves_link_and_writes_real_file() {
         // 关键：写入应作用于链接指向的真实文件，且链接结构不被破坏。
-        setup_home("symlink_keep");
+        let _home = setup_home("symlink_keep");
         let target = store::target_path().unwrap();
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         let real = target.parent().unwrap().join("real.json");
         fs::write(&real, "{\"OLD\":true}").unwrap();
-        std::os::unix::fs::symlink(&real, &target).unwrap();
+        if !symlink_or_skip(&real, &target, "symlink_write_preserves_link_and_writes_real_file") {
+            return;
+        }
 
         atomic_write("{\"NEW\":true}", true).unwrap();
 
@@ -289,11 +395,13 @@ mod tests {
 
     #[test]
     fn dangling_symlink_write_is_rejected() {
-        setup_home("dangling");
+        let _home = setup_home("dangling");
         let target = store::target_path().unwrap();
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         let missing = target.parent().unwrap().join("nonexistent.json");
-        std::os::unix::fs::symlink(&missing, &target).unwrap();
+        if !symlink_or_skip(&missing, &target, "dangling_symlink_write_is_rejected") {
+            return;
+        }
 
         let err = atomic_write("{\"x\":1}", true).unwrap_err().to_string();
         assert!(
@@ -308,7 +416,7 @@ mod tests {
     #[test]
     fn backup_copies_non_utf8_bytes() {
         // 关键：备份必须是字节级复制，非 UTF-8 内容也要能备份。
-        setup_home("bak_nonutf8");
+        let _home = setup_home("bak_nonutf8");
         let p = store::target_path().unwrap();
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         let raw = [0x7b, 0xff, 0xfe, 0x7d];
@@ -321,25 +429,28 @@ mod tests {
 
     #[test]
     fn backup_of_missing_file_fails_cleanly() {
-        setup_home("bak_missing");
+        let _home = setup_home("bak_missing");
         let p = store::target_path().unwrap();
         assert!(store::backup_file(&p).is_err(), "源文件不存在时备份应报错");
     }
 
+    /// 写入失败路径不应留下临时文件垃圾。
+    ///
+    /// 仅 Unix：Windows 上目录的只读属性不会阻止在其中创建文件，
+    /// 无法用这种方式制造写入失败。
+    #[cfg(unix)]
     #[test]
     fn failed_write_cleans_up_temp_file() {
-        // 写入失败路径不应留下临时文件垃圾。
-        let base = setup_home("cleanup");
+        let _home = setup_home("cleanup");
         let p = store::target_path().unwrap();
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        // 造一个不可写目录会让 rename 失败；这里用更稳妥的方式：
-        // 先让目标父目录只读。
+        // 让目标父目录只读，使临时文件创建失败。
         let dir = p.parent().unwrap().to_path_buf();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
         let result = atomic_write("{\"x\":1}", false);
-        // 恢复权限，避免影响后续测试
+        // 恢复权限，避免影响清理
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = result;
+        assert!(result.is_err(), "只读目录下写入应当失败");
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -347,6 +458,5 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "失败后不应残留临时文件，实际: {:?}", leftovers);
-        let _ = base;
     }
 }

@@ -1,7 +1,13 @@
+// Windows 上声明为 GUI 子系统，避免启动时多弹一个黑色控制台窗口。
+// `not(test)` 保证测试二进制仍是控制台程序，否则 `cargo test` 的输出看不到。
+#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
 mod app;
 mod config;
 mod model;
 mod store;
+#[cfg(test)]
+mod testutil;
 
 use eframe::egui;
 
